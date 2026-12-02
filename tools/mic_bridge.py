@@ -121,8 +121,8 @@ def open_serial(port: str, baud: int) -> int:
     attrs[6][termios.VTIME] = 0
     
     # Set baud rate
-    termios.cfsetispeed(attrs, baud)
-    termios.cfsetospeed(attrs, baud)
+    baud_const = getattr(termios, f"B{baud}", termios.B921600); attrs[4] = baud_const
+    attrs[5] = baud_const
     
     termios.tcsetattr(fd, termios.TCSANOW, attrs)
     return fd
@@ -362,7 +362,7 @@ def main_loop(port: str, baud: int, loopback: bool):
             
             # Send heartbeat every 500 ms
             if now - last_heartbeat_tx >= 500:
-                hb_payload = struct.pack(HEARTBEAT_FMT, int(now), 0x01)
+                hb_payload = struct.pack(HEARTBEAT_FMT, int(now) & 0xFFFFFFFF, 0x01)
                 write_packet(serial_fd, PKT_HEARTBEAT, 0, hb_payload)
                 last_heartbeat_tx = now
             

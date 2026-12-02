@@ -36,11 +36,11 @@ LOG_MODULE_REGISTER(exm_probe, LOG_LEVEL_INF);
 static const struct device *i2c0_dev;
 static const struct device *adc_dev;
 static const struct device *uart_dev;
-static struct gpio_dt_spec status_led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
+static struct gpio_dt_spec status_led = GPIO_DT_SPEC_GET_OR(DT_ALIAS(led0), gpios, {0});
 static struct k_work_q probe_work_q;
 static uint32_t seq_num = 0;
 static uint32_t last_heartbeat = 0;
-static uint8_t hmac_key[32] = {0x42};  /* EXM_DEV_HMAC_KEY - OTP in production */
+static uint8_t hmac_key[32];  /* EXM_DEV_HMAC_KEY - OTP in production */
 
 /* ─── Ring Buffers ─── */
 static uint8_t audio_ring[2][320];  /* 2 x 10ms frames @ 16kHz 16-bit mono */
@@ -49,19 +49,100 @@ static volatile int audio_read_idx = 0;
 static volatile bool audio_ring_full = false;
 
 /* ─── HMAC-SHA256 (simplified for firmware - use mbedTLS in production) ─── */
+static inline uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
+
+static void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
+    static const uint32_t k[64] = {
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+    };
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)block[i*4] << 24) | ((uint32_t)block[i*4+1] << 16) |
+               ((uint32_t)block[i*4+2] << 8) | (uint32_t)block[i*4+3];
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = rotr32(w[i-15], 7) ^ rotr32(w[i-15], 18) ^ (w[i-15] >> 3);
+        uint32_t s1 = rotr32(w[i-2], 17) ^ rotr32(w[i-2], 19) ^ (w[i-2] >> 10);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint32_t a=state[0], b=state[1], c=state[2], d=state[3];
+    uint32_t e=state[4], f=state[5], g=state[6], h=state[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + k[i] + w[i];
+        uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    state[0]+=a; state[1]+=b; state[2]+=c; state[3]+=d;
+    state[4]+=e; state[5]+=f; state[6]+=g; state[7]+=h;
+}
+
+static void sha256_oneshot(const uint8_t *data, size_t len, uint8_t out[32]) {
+    uint32_t state[8] = {
+        0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+        0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
+    };
+    uint8_t buf[64];
+    size_t pos = 0;
+    while (pos + 64 <= len) {
+        sha256_transform(state, data + pos);
+        pos += 64;
+    }
+    size_t rem = len - pos;
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf, data + pos, rem);
+    buf[rem] = 0x80;
+    if (rem >= 56) {
+        sha256_transform(state, buf);
+        memset(buf, 0, sizeof(buf));
+    }
+    uint64_t bits = (uint64_t)len * 8;
+    for (int i = 0; i < 8; i++) buf[56 + i] = (uint8_t)(bits >> (56 - i * 8));
+    sha256_transform(state, buf);
+    for (int i = 0; i < 8; i++) {
+        out[i*4]   = (uint8_t)(state[i] >> 24);
+        out[i*4+1] = (uint8_t)(state[i] >> 16);
+        out[i*4+2] = (uint8_t)(state[i] >> 8);
+        out[i*4+3] = (uint8_t)(state[i]);
+    }
+}
+
 static void hmac_sha256_fw(const uint8_t *key, size_t key_len,
                            const uint8_t *data, size_t data_len,
                            uint8_t *output) {
-    /* In production, use mbedTLS or hardware acceleration.
-     * For prototype, use software implementation from host. */
-    /* Placeholder - compile with CONFIG_MBEDTLS for real HMAC */
-    (void)key; (void)key_len; (void)data; (void)data_len;
-    memset(output, 0xAA, 32);  /* Dummy HMAC for prototype */
+    uint8_t k_pad[64];
+    memset(k_pad, 0, sizeof(k_pad));
+    if (key_len > 64) {
+        sha256_oneshot(key, key_len, k_pad);
+    } else {
+        memcpy(k_pad, key, key_len);
+    }
+    uint8_t inner_buf[64 + 64];
+    for (int i = 0; i < 64; i++) inner_buf[i] = k_pad[i] ^ 0x36;
+    memcpy(inner_buf + 64, data, data_len);
+    uint8_t inner_hash[32];
+    sha256_oneshot(inner_buf, 64 + data_len, inner_hash);
+
+    uint8_t outer_buf[64 + 32];
+    for (int i = 0; i < 64; i++) outer_buf[i] = k_pad[i] ^ 0x5c;
+    memcpy(outer_buf + 64, inner_hash, 32);
+    sha256_oneshot(outer_buf, 96, output);
 }
 
 /* ─── CRC-16 ─── */
-static uint16_t crc16_ccitt(const uint8_t *data, size_t len) {
-    return crc16(0xFFFF, data, len, 0x1021, false, false);
+static uint16_t exm_fw_crc16(const uint8_t *data, size_t len) {
+    return exm_crc16(data, len);
 }
 
 /* ─── Packet Send ─── */
@@ -79,14 +160,14 @@ static int send_packet(uint8_t type, uint8_t flags, const void *payload, size_t 
     uint8_t crc_buf[6 + 512];
     memcpy(crc_buf, &hdr, 6);
     memcpy(crc_buf + 6, payload, payload_len);
-    hdr.crc16 = crc16_ccitt(crc_buf, 6 + payload_len);
+    hdr.crc16 = exm_fw_crc16(crc_buf, 6 + payload_len);
 
     uint8_t packet[8 + 512];
     memcpy(packet, &hdr, 8);
     memcpy(packet + 8, payload, payload_len);
 
-    int written = uart_tx(uart_dev, packet, 8 + payload_len, SYS_FOREVER_US);
-    return written;
+    for (size_t i = 0; i < 8 + payload_len; i++) { uart_poll_out(uart_dev, packet[i]); }
+    return (int)(8 + payload_len);
 }
 
 /* ─── Probe: I2C Scan ─── */
@@ -221,7 +302,7 @@ static void cdc_acm_rx_cb(const struct device *dev, void *user_data) {
                     uint8_t crc_buf[6 + 512];
                     memcpy(crc_buf, &hdr, 6);
                     memcpy(crc_buf + 6, rx_buf, payload_needed);
-                    if (crc16_ccitt(crc_buf, 6 + payload_needed) == hdr.crc16) {
+                    if (exm_fw_crc16(crc_buf, 6 + payload_needed) == hdr.crc16) {
                         /* Handle packet */
                         if (hdr.type == PKT_PROBE_CMD && payload_needed == sizeof(ExmProbeCmd)) {
                             ExmProbeCmd *cmd = (ExmProbeCmd *)rx_buf;
@@ -270,7 +351,7 @@ static void heartbeat_timer(struct k_timer *timer) {
 
     /* Watchdog: if no host heartbeat for >2s, blink rapidly */
     if (k_uptime_get_32() - last_heartbeat > 2000) {
-        gpio_pin_toggle_dt(&status_led);
+        if (status_led.port) { gpio_pin_toggle_dt(&status_led); }
     }
 }
 
@@ -280,6 +361,8 @@ K_THREAD_STACK_DEFINE(probe_work_q_stack, 4096);
 /* ─── Main ─── */
 int main(void) {
     LOG_INF("ExMachina Smart Bench Probe starting...");
+
+    memset(hmac_key, 0x42, sizeof(hmac_key));
 
     /* Initialize timer */
     k_timer_init(&hb_timer, heartbeat_timer, NULL);
@@ -295,7 +378,7 @@ int main(void) {
     }
 
     /* Status LED */
-    gpio_pin_configure_dt(&status_led, GPIO_OUTPUT_ACTIVE);
+    if (status_led.port && gpio_is_ready_dt(&status_led)) { gpio_pin_configure_dt(&status_led, GPIO_OUTPUT_ACTIVE); }
 
     /* USB CDC-ACM */
     int ret = usb_enable(NULL);
@@ -312,19 +395,39 @@ int main(void) {
     k_work_queue_start(&probe_work_q, probe_work_q_stack,
                        K_THREAD_STACK_SIZEOF(probe_work_q_stack),
                        K_PRIO_COOP(7), NULL);
-    k_thread_name_set(probe_work_q.thread, "probe_wq");
+    k_thread_name_set(k_work_queue_thread_get(&probe_work_q), "probe_wq");
 
     /* Start heartbeat timer (500ms) */
     k_timer_start(&hb_timer, K_MSEC(500), K_MSEC(500));
 
     LOG_INF("Probe ready on USB CDC");
 
+    /* Demo NPN driver (GP14) & Hardware Trigger Button (GP15) */
+    const struct device *gpio0 = DEVICE_DT_GET(DT_NODELABEL(gpio0));
+    if (device_is_ready(gpio0)) {
+        gpio_pin_configure(gpio0, 14, GPIO_OUTPUT_INACTIVE);
+        gpio_pin_configure(gpio0, 15, GPIO_INPUT | GPIO_PULL_UP);
+    }
+
     /* Main loop */
+    uint32_t tick = 0;
     while (1) {
         k_sleep(K_MSEC(100));
+        tick++;
+
+        /* Toggle GP14 every 500ms to drive the NPN + LED1 demo load */
+        if (device_is_ready(gpio0) && (tick % 5 == 0)) {
+            gpio_pin_toggle(gpio0, 14);
+        }
+
+        /* Press GP15 button (active-low) to sample GP26 rail & send PKT_PROBE_INTENT */
+        if (device_is_ready(gpio0) && gpio_pin_get(gpio0, 15) == 0) {
+            probe_read_rail();
+            k_sleep(K_MSEC(300)); /* debounce */
+        }
 
         /* Blink status LED */
-        gpio_pin_toggle_dt(&status_led);
+        if (status_led.port) { gpio_pin_toggle_dt(&status_led); }
     }
     return 0;
 }

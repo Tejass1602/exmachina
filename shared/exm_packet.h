@@ -83,7 +83,7 @@ typedef struct {
 #ifdef __cplusplus
 #define EXM_STATIC_ASSERT(c, m) static_assert(c, m)
 #else
-#define EXM_STATIC_ASSERT(c, m) EXM_STATIC_ASSERT(c, m)
+#define EXM_STATIC_ASSERT(c, m) _Static_assert(c, m)
 #endif
 EXM_STATIC_ASSERT(sizeof(ExmHeader) == 8, "ExmHeader must be 8 bytes");
 EXM_STATIC_ASSERT(sizeof(ExmAudioFrame) == 324, "ExmAudioFrame must be 324 bytes");
