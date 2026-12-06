@@ -1,7 +1,7 @@
 / {
     chosen {
-        zephyr,console = &cdc_acm_uart0;
-        zephyr,shell-uart = &cdc_acm_uart0;
+        zephyr,console = &uart0;
+        zephyr,shell-uart = &uart0;
     };
 };
 
@@ -17,4 +17,10 @@
 
 &adc {
     status = "okay";
+};
+
+&uart0 {
+    status = "okay";
+    current-speed = <115200>;
+    /* tx-pin and rx-pin are not needed - they're fixed on Pico */
 };

@@ -37,7 +37,7 @@ LOG_MODULE_REGISTER(exm_probe, LOG_LEVEL_INF);
 /* ─── Audio Ring Buffer (>= 100ms = 1600 samples = 3200 bytes) ─── */
 #define AUDIO_RING_SIZE     3200   /* 100ms @ 16kHz 16-bit mono = 1600 samples = 3200 bytes */
 static uint8_t audio_ring_buf[AUDIO_RING_SIZE];
-static struct ring_buf audio_rb;
+struct ring_buf audio_rb;
 
 /* ─── Global State ─── */
 static const struct device *i2c0_dev;
@@ -216,7 +216,7 @@ static void probe_scan_i2c(void) {
 }
 
 /* ─── Probe: Rail Voltage ─── */
-static void probe_read_rail(void) {
+void probe_read_rail(void) {
     ExmProbeIntent intent = {0};
     intent.intent_id = INTENT_CHECK_RAIL;
     intent.confidence = 200;
@@ -271,54 +271,6 @@ static void probe_pulse_stim(uint8_t param0, uint16_t param1) {
     LOG_INF("Pulse stim: param0=%u, param1=%u", param0, param1);
     /* TODO: Implement GPIO pulse on GP22 or similar */
 }
-
-/* ─── KWS Thread ─── */
-#define KWS_THREAD_STACK_SIZE  4096
-#define KWS_THREAD_PRIORITY    K_PRIO_COOP(6)
-
-static void kws_thread_fn(void *arg1, void *arg2, void *arg3) {
-    ARG_UNUSED(arg1);
-    ARG_UNUSED(arg2);
-    ARG_UNUSED(arg3);
-
-    LOG_INF("KWS thread started");
-
-    int16_t frame[160];
-    uint8_t byte_buf[320];
-
-    while (1) {
-        /* Wait for a full frame (320 bytes = 160 int16 samples) */
-        unsigned int key = irq_lock();
-        size_t avail = ring_buf_size_get(&audio_rb);
-        irq_unlock(key);
-
-        if (avail >= 320) {
-            key = irq_lock();
-            size_t got = ring_buf_get(&audio_rb, byte_buf, 320);
-            irq_unlock(key);
-
-            if (got == 320) {
-                /* Convert bytes to int16_t array (little-endian) */
-                for (int i = 0; i < 160; i++) {
-                    frame[i] = (int16_t)(byte_buf[i*2] | (byte_buf[i*2+1] << 8));
-                }
-
-                /* Process frame through KWS */
-                if (kws_process_frame(frame, 160)) {
-                    /* Voice detected - trigger rail probe */
-                    LOG_INF("KWS trigger -> probe_read_rail()");
-                    probe_read_rail();
-                }
-            }
-        } else {
-            /* No full frame available, sleep a bit */
-            k_sleep(K_MSEC(5));
-        }
-    }
-}
-
-K_THREAD_DEFINE(kws_thread, KWS_THREAD_STACK_SIZE, kws_thread_fn, NULL, NULL, NULL,
-                KWS_THREAD_PRIORITY, 0, 0);
 
 /* ─── USB CDC RX Handler ─── */
 static void cdc_acm_rx_cb(const struct device *dev, void *user_data) {
@@ -414,7 +366,7 @@ int main(void) {
     /* Initialize audio ring buffer */
     ring_buf_init(&audio_rb, AUDIO_RING_SIZE, audio_ring_buf);
 
-    /* Initialize KWS */
+    /* Initialize KWS (lightweight init, heavy init deferred to KWS thread) */
     kws_init();
 
     /* Initialize timer */
@@ -423,7 +375,16 @@ int main(void) {
     /* Initialize devices */
     i2c0_dev = DEVICE_DT_GET(I2C0_NODE);
     adc_dev = DEVICE_DT_GET(ADC_NODE);
-    uart_dev = DEVICE_DT_GET(DT_CHOSEN(zephyr_console));
+
+    /* USB CDC-ACM must be enabled first */
+    int ret = usb_enable(NULL);
+    if (ret != 0) {
+        LOG_ERR("USB enable failed: %d", ret);
+        return ret;
+    }
+
+    /* Get USB CDC-ACM device for binary packet communication */
+    uart_dev = DEVICE_DT_GET(DT_NODELABEL(cdc_acm_uart0));
 
     if (!device_is_ready(i2c0_dev) || !device_is_ready(adc_dev) || !device_is_ready(uart_dev)) {
         LOG_ERR("Devices not ready");
@@ -433,14 +394,7 @@ int main(void) {
     /* Status LED */
     if (status_led.port && gpio_is_ready_dt(&status_led)) { gpio_pin_configure_dt(&status_led, GPIO_OUTPUT_ACTIVE); }
 
-    /* USB CDC-ACM */
-    int ret = usb_enable(NULL);
-    if (ret != 0) {
-        LOG_ERR("USB enable failed: %d", ret);
-        return ret;
-    }
-
-    /* Set RX callback */
+    /* Set RX callback - no DTR wait, non-blocking */
     uart_irq_callback_user_data_set(uart_dev, cdc_acm_rx_cb, NULL);
     uart_irq_rx_enable(uart_dev);
 

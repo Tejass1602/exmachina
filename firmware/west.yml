@@ -1,0 +1,16 @@
+manifest:
+  remotes:
+    - name: zephyrproject-rtos
+      url-base: https://github.com/zephyrproject-rtos
+    - name: tflite
+      url-base: https://github.com/tensorflow
+
+  projects:
+    - name: tflite-micro
+      remote: tflite
+      repo-path: tflite-micro
+      path: modules/lib/tflite-micro
+      revision: main
+
+  self:
+    path: /home/tejas/Projects/exmachina/firmware

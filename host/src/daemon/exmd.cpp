@@ -18,6 +18,7 @@
 #include <atomic>
 #include <csignal>
 #include <cstdarg>
+#include <sys/ioctl.h>
 
 #include "../shared/exm_packet.h"
 #include "daemon/hmac_sha256.h"
@@ -34,6 +35,12 @@ struct ExmdConfig {
     size_t hmac_key_len = 0;
 };
 
+/* ─── Configuration Constants ─── */
+static constexpr int EPLL_WAIT_TIMEOUT_MS = 100;    // epoll timeout (ms)
+static constexpr int HTTP_CONNECT_TIMEOUT_MS = 5000; // connect timeout
+static constexpr int HTTP_SEND_TIMEOUT_MS = 10000;  // send timeout
+static constexpr int HTTP_RECV_TIMEOUT_MS = 30000;  // recv timeout (LLM can be slow)
+
 /* ─── Global State ─── */
 static ExmdConfig g_config;
 static std::atomic<bool> g_running{true};
@@ -44,6 +51,10 @@ static int g_mic_fd = -1;          /* arecord pipe fd */
 static uint32_t g_last_valid_seq = 0;
 static uint8_t g_hmac_key[32];
 static bool g_hmac_key_set = false;
+
+/* ─── RX Buffer for robust packet framing ─── */
+static std::vector<uint8_t> g_rx_buffer;  // persistent RX buffer for serial
+static const uint16_t EXM_MAGIC = 0x4558; // "XE" magic bytes
 
 /* ─── Audio Streaming Constants ─── */
 #define AUDIO_FRAME_BYTES 320      /* 160 samples * 2 bytes = 320 bytes (10ms @ 16kHz 16-bit mono) */
@@ -65,6 +76,8 @@ static int open_serial(const char* port, int baud) {
     }
     
     cfmakeraw(&tty);
+    // Explicitly ensure ICANON is off (cfmakeraw does this, but be explicit)
+    tty.c_lflag &= ~ICANON;
     cfsetispeed(&tty, baud);
     cfsetospeed(&tty, baud);
     
@@ -72,7 +85,7 @@ static int open_serial(const char* port, int baud) {
     tty.c_cflag &= ~CSTOPB;
     tty.c_cflag &= ~CSIZE;
     tty.c_cflag |= CS8;
-    tty.c_cflag |= CREAD | CLOCAL;
+    tty.c_cflag |= CREAD | CLOCAL;  // CLOCAL ignores modem status lines (DCD)
     
     tty.c_cc[VMIN] = 0;
     tty.c_cc[VTIME] = 0;
@@ -82,7 +95,13 @@ static int open_serial(const char* port, int baud) {
         return -1;
     }
     
-    tcflush(fd, TCIOFLUSH);
+    // Assert DTR/RTS to ensure device is ready
+    int status;
+    ioctl(fd, TIOCMGET, &status);
+    status |= TIOCM_DTR | TIOCM_RTS;
+    ioctl(fd, TIOCMSET, &status);
+    
+    tcflush(fd, TCIFLUSH);
     return fd;
 }
 
@@ -135,25 +154,141 @@ static bool send_packet(int fd, uint8_t type, uint8_t flags, const void* payload
     return write_all(fd, packet, 8 + payload_len) == (ssize_t)(8 + payload_len);
 }
 
-static bool recv_packet(int fd, ExmHeader* hdr, uint8_t* payload, size_t max_payload) {
-    ssize_t n = read_exact(fd, hdr, sizeof(ExmHeader));
-    if (n != sizeof(ExmHeader)) return false;
+/* Try to extract one complete packet from the RX buffer.
+ * Returns true if a complete valid packet was extracted and removed from buffer.
+ * Returns false if no complete packet available or if buffer needs more data. */
+static bool try_extract_packet(ExmHeader* hdr, uint8_t* payload, size_t max_payload) {
+    // Need at least header (8 bytes)
+    if (g_rx_buffer.size() < sizeof(ExmHeader)) {
+        return false;
+    }
     
-    if (hdr->magic != 0x4558) return false;
-    if (hdr->payload_len > max_payload) return false;
-    if (hdr->payload_len > 512) return false;
+    // Scan for magic bytes (0x4558 = "XE")
+    size_t magic_pos = std::string::npos;
+    for (size_t i = 0; i + 1 < g_rx_buffer.size(); ++i) {
+        uint16_t magic = (uint16_t)g_rx_buffer[i] | ((uint16_t)g_rx_buffer[i + 1] << 8);
+        if (magic == EXM_MAGIC) {
+            magic_pos = i;
+            break;
+        }
+    }
     
-    n = read_exact(fd, payload, hdr->payload_len);
-    if (n != (ssize_t)hdr->payload_len) return false;
+    if (magic_pos == std::string::npos) {
+        // No magic found - keep last byte in case it's start of magic
+        if (g_rx_buffer.size() > 1) {
+            printf("[PARSE] No magic found, buffer size=%zu, resync: keeping last byte\n", g_rx_buffer.size());
+            fflush(stdout);
+            if (g_rx_buffer.size() > 1) {
+                g_rx_buffer.erase(g_rx_buffer.begin(), g_rx_buffer.end() - 1);
+            }
+        }
+        return false;
+    }
+    
+    // Discard any prefix before magic
+    if (magic_pos > 0) {
+        printf("[PARSE] Resync: skipped %zu bytes before magic\n", magic_pos);
+        fflush(stdout);
+        g_rx_buffer.erase(g_rx_buffer.begin(), g_rx_buffer.begin() + magic_pos);
+    }
+    
+    // Need at least full header
+    if (g_rx_buffer.size() < sizeof(ExmHeader)) {
+        return false;
+    }
+    
+    // Parse header
+    ExmHeader parsed_hdr;
+    std::memcpy(&parsed_hdr, g_rx_buffer.data(), sizeof(ExmHeader));
+    
+    // Validate header
+    if (parsed_hdr.magic != EXM_MAGIC) {
+        // Corrupted - drop first byte and retry
+        printf("[PARSE] Bad magic 0x%04x, dropping 1 byte\n", parsed_hdr.magic);
+        fflush(stdout);
+        g_rx_buffer.erase(g_rx_buffer.begin());
+        return false;
+    }
+    if (parsed_hdr.payload_len > max_payload || parsed_hdr.payload_len > 512) {
+        // Invalid payload length - drop header and resync
+        printf("[PARSE] Invalid payload_len=%u (max=%zu), dropping header\n", 
+               parsed_hdr.payload_len, max_payload);
+        fflush(stdout);
+        g_rx_buffer.erase(g_rx_buffer.begin(), g_rx_buffer.begin() + sizeof(ExmHeader));
+        return false;
+    }
+    
+    // Check if we have full payload
+    size_t total_len = sizeof(ExmHeader) + parsed_hdr.payload_len;
+    if (g_rx_buffer.size() < total_len) {
+        return false; // Need more data
+    }
     
     // Verify CRC
     uint8_t crc_buf[6 + 512];
-    std::memcpy(crc_buf, hdr, 6);
-    std::memcpy(crc_buf + 6, payload, hdr->payload_len);
-    uint16_t crc = exm_crc16(crc_buf, 6 + hdr->payload_len);
-    if (crc != hdr->crc16) return false;
+    std::memcpy(crc_buf, g_rx_buffer.data(), 6);
+    std::memcpy(crc_buf + 6, g_rx_buffer.data() + sizeof(ExmHeader), parsed_hdr.payload_len);
+    uint16_t crc = exm_crc16(crc_buf, 6 + parsed_hdr.payload_len);
+    if (crc != parsed_hdr.crc16) {
+        // CRC mismatch - drop header and resync
+        printf("[PARSE] CRC mismatch: got 0x%04x, expected 0x%04x, payload_len=%u\n",
+               crc, parsed_hdr.crc16, parsed_hdr.payload_len);
+        fflush(stdout);
+        g_rx_buffer.erase(g_rx_buffer.begin(), g_rx_buffer.begin() + sizeof(ExmHeader));
+        return false;
+    }
     
+    // Valid packet! Extract it - only log PROBE_INTENT and errors, not heartbeats
+    if (parsed_hdr.type == PKT_PROBE_INTENT) {
+        printf("[PARSE] OK: type=0x%02x, len=%u, seq=%u\n", 
+               parsed_hdr.type, parsed_hdr.payload_len, 
+               ((ExmProbeIntent*)(g_rx_buffer.data() + 8))->seq_num);
+        fflush(stdout);
+    }
+    
+    std::memcpy(hdr, &parsed_hdr, sizeof(ExmHeader));
+    std::memcpy(payload, g_rx_buffer.data() + sizeof(ExmHeader), parsed_hdr.payload_len);
+    
+    // Remove packet from buffer
+    g_rx_buffer.erase(g_rx_buffer.begin(), g_rx_buffer.begin() + total_len);
     return true;
+}
+
+/* Drain serial fd completely, then try to extract ALL complete packets.
+ * Returns true if at least one complete valid packet was extracted. */
+static bool recv_packet(int fd, ExmHeader* hdr, uint8_t* payload, size_t max_payload) {
+    bool extracted_any = false;
+    
+    // Drain serial fd completely - loop until EAGAIN/EWOULDBLOCK
+    while (true) {
+        uint8_t temp_buf[256];
+        ssize_t n = read(fd, temp_buf, sizeof(temp_buf));
+        if (n > 0) {
+            // Only log RX for non-heartbeat packets (type is at index 2)
+            if (n >= 4 && temp_buf[2] != PKT_HEARTBEAT) {
+                printf("[RX] got %zd bytes (first 4: %02x %02x %02x %02x)\n",
+                       n, temp_buf[0], temp_buf[1], temp_buf[2], temp_buf[3]);
+                fflush(stdout);
+            }
+            g_rx_buffer.insert(g_rx_buffer.end(), temp_buf, temp_buf + n);
+        } else if (n == 0) {
+            // No more data available right now (VMIN=0, VTIME=0)
+            break;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;  // No more data available
+        } else {
+            perror("read serial");
+            return false;
+        }
+    }
+    
+    // Try to extract ALL complete packets from buffer (no break!)
+    while (try_extract_packet(hdr, payload, max_payload)) {
+        extracted_any = true;
+        // Continue looping to extract ALL packets from buffer
+    }
+    
+    return extracted_any;
 }
 
 /* ─── HMAC Verification ─── */
@@ -297,7 +432,7 @@ static bool run_mock_tests() {
     return true;
 }
 
-/* ─── LLM Client ─── */
+/* ─── HTTP Client with Timeouts ─── */
 static bool send_to_llm(const char* prompt, std::string& response) {
     // Parse URL
     std::string url = g_config.llm_url;
@@ -305,22 +440,54 @@ static bool send_to_llm(const char* prompt, std::string& response) {
     int port = 8080;
     std::string path = "/completion";
     
-    // Simple HTTP POST
+    // Simple HTTP POST with timeouts
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) return false;
+    
+    // Set non-blocking for connect timeout
+    int flags = fcntl(sock, F_GETFL, 0);
+    fcntl(sock, F_SETFL, flags | O_NONBLOCK);
     
     struct sockaddr_in addr = {};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
     
+    // Connect with timeout
     if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        close(sock);
-        return false;
+        if (errno != EINPROGRESS) {
+            close(sock);
+            return false;
+        }
+        
+        // Wait for connect to complete
+        struct pollfd pfd = {sock, POLLOUT, 0};
+        if (poll(&pfd, 1, HTTP_CONNECT_TIMEOUT_MS) <= 0) {
+            close(sock);
+            return false;
+        }
+        
+        // Check connect result
+        int error = 0;
+        socklen_t len = sizeof(error);
+        getsockopt(sock, SOL_SOCKET, SO_ERROR, &error, &len);
+        if (error != 0) {
+            close(sock);
+            return false;
+        }
     }
     
-    // JSON request
-    std::string json = "{\"prompt\":\"" + std::string(prompt) + "\",\"n_predict\":512,\"temperature\":0.1,\"_grammar\":\"unified_diff\"}";
+    // Restore blocking mode for send/recv
+    fcntl(sock, F_SETFL, flags);
+    
+    // Set send/recv timeouts
+    struct timeval send_timeout = {HTTP_SEND_TIMEOUT_MS / 1000, (HTTP_SEND_TIMEOUT_MS % 1000) * 1000};
+    struct timeval recv_timeout = {HTTP_RECV_TIMEOUT_MS / 1000, (HTTP_RECV_TIMEOUT_MS % 1000) * 1000};
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &recv_timeout, sizeof(recv_timeout));
+    
+    // JSON request with strict stop sequences and low token limit
+    std::string json = "{\"prompt\":\"" + std::string(prompt) + "\",\"n_predict\":64,\"temperature\":0.1,\"stop\":[\"###\",\"\\n\\n\",\"###system\",\"###user\",\"###assistant\"],\"_grammar\":\"unified_diff\"}";
     char request[4096];
     snprintf(request, sizeof(request),
         "POST %s HTTP/1.1\r\n"
@@ -334,7 +501,7 @@ static bool send_to_llm(const char* prompt, std::string& response) {
     
     send(sock, request, strlen(request), 0);
     
-    // Read response (simplified)
+    // Read response (with timeout)
     char buffer[8192];
     ssize_t n = recv(sock, buffer, sizeof(buffer) - 1, 0);
     close(sock);
@@ -377,6 +544,8 @@ static void run_daemon() {
         exit(1);
     }
     printf("  Serial opened: fd=%d\n", g_serial_fd);
+    printf("  Serial ready, entering epoll loop...\n");
+    fflush(stdout);
     
     // Epoll setup
     g_epoll_fd = epoll_create1(0);
@@ -447,6 +616,7 @@ static void run_daemon() {
         int flags = fcntl(g_mic_fd, F_GETFL, 0);
         fcntl(g_mic_fd, F_SETFL, flags | O_NONBLOCK);
         
+        struct epoll_event ev;
         ev.events = EPOLLIN;
         ev.data.fd = g_mic_fd;
         if (epoll_ctl(g_epoll_fd, EPOLL_CTL_ADD, g_mic_fd, &ev) < 0) {
@@ -458,6 +628,7 @@ static void run_daemon() {
     }
     
     printf("Daemon running (Ctrl+C to stop)...\n");
+    fflush(stdout);
     
     uint8_t rx_payload[512];
     struct epoll_event events[8];
@@ -468,7 +639,7 @@ static void run_daemon() {
     static uint32_t audio_seq = 0;
     
     while (g_running) {
-        int n = epoll_wait(g_epoll_fd, events, 8, 100);
+        int n = epoll_wait(g_epoll_fd, events, 8, EPLL_WAIT_TIMEOUT_MS);
         if (n < 0) {
             if (errno == EINTR) continue;
             perror("epoll_wait");
@@ -498,32 +669,59 @@ static void run_daemon() {
                         
                         printf("Received PROBE_INTENT: seq=%u, intent=%u, conf=%u\n",
                                intent->seq_num, intent->intent_id, intent->confidence);
+                        fflush(stdout);
                         
                         if (verify_probe_intent(intent)) {
                             printf("  HMAC verified, seq=%u\n", intent->seq_num);
+                            fflush(stdout);
                             
                             // Build prompt for LLM with telemetry + RAG context
-                            // For now, just echo back
-                            std::string prompt = "###system\\nYou are ExMachina, an embedded hardware fault-diagnosis instrument. Given rail voltage and ripple in mV, output 3 terse lines: FAULT, LIKELY CAUSE, NEXT STEP. ###\\n###user\\nintent=CHECK_RAIL rail_mv=" + std::to_string(intent->rail_mv) + " ripple_mv=" + std::to_string(intent->ripple_mv) + " /no_think ###\\n###assistant\\n";
+                            // End with FAULT: so model completes the diagnosis directly
+                            std::string prompt = "###system\\nYou are ExMachina, an embedded hardware fault-diagnosis instrument. Given rail voltage and ripple in mV, output 3 terse lines: FAULT, LIKELY CAUSE, NEXT STEP. ###\\n###user\\nintent=CHECK_RAIL rail_mv=" + std::to_string(intent->rail_mv) + " ripple_mv=" + std::to_string(intent->ripple_mv) + " /no_think ###\\n###assistant\\nFAULT:";
                             
                             // TODO: Fuse with RAG context from M3+M4
+                            
+                            // Timestamp before LLM call
+                            auto t_llm_start = std::chrono::steady_clock::now();
+                            auto t0 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                t_llm_start.time_since_epoch()).count();
+                            printf("  [+0ms] Calling LLM...\n");
+                            fflush(stdout);
                             
                             // Send to LLM
                             std::string response;
                             if (send_to_llm(prompt.c_str(), response)) {
+                                auto t_llm_end = std::chrono::steady_clock::now();
+                                auto t1 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    t_llm_end.time_since_epoch()).count();
+                                printf("  [+%lldms] LLM returned\n", t1 - t0);
+                                fflush(stdout);
+                                
                                 printf("  Telemetry: rail=%u mV, ripple=%u mV\n", intent->rail_mv, intent->ripple_mv);
+                                fflush(stdout);
                                 auto cp = response.find("\"content\":\"");
                                 auto ce = response.find("\",\"", cp + 11);
                                 std::string txt = (cp != std::string::npos && ce != std::string::npos ? 
                                     response.substr(cp + 11, ce - cp - 11) : response);
+                                // Clean up: remove stop sequence artifacts
                                 auto tk = txt.find("###");
-                                if (tk != std::string::npos) txt = txt.substr(tk + 3);
+                                if (tk != std::string::npos) txt = txt.substr(0, tk);
+                                // Remove any stray "###" or "assistant" artifacts
+                                while ((tk = txt.find("###")) != std::string::npos) txt.erase(tk, 3);
+                                while ((tk = txt.find("assistant")) != std::string::npos) txt.erase(tk, 9);
+                                // Ensure it starts with FAULT:
+                                if (txt.find("FAULT:") != 0) {
+                                    txt = "FAULT: " + txt;
+                                }
+                                // Replace \n with actual newlines
                                 for (size_t i = 0; (i = txt.find("\\n", i)) != std::string::npos; i += 1) txt.replace(i, 2, "\n");
                                 printf("  [DIAGNOSIS]\n%s\n", txt.c_str());
+                                fflush(stdout);
                                 // TODO: Parse response, apply via sandbox if unified diff
                             }
                         } else {
                             printf("  HMAC verification FAILED\n");
+                            fflush(stdout);
                         }
                     }
                     else if (hdr.type == PKT_HEARTBEAT) {
@@ -623,8 +821,13 @@ int main(int argc, char** argv) {
         }
     }
     
-    signal(SIGINT, signal_handler);
-    signal(SIGTERM, signal_handler);
+    // Use sigaction instead of signal() - SA_RESTART=0 so epoll_wait is interrupted
+    struct sigaction sa = {};
+    sa.sa_handler = signal_handler;
+    sa.sa_flags = 0;  // NO SA_RESTART - we want EINTR to break epoll_wait
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
     
     run_daemon();
     
