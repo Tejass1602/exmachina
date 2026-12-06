@@ -29,6 +29,7 @@ struct ExmdConfig {
     int baud_rate = 921600;
     const char* llm_url = "http://127.0.0.1:8080/completion";
     bool mock_serial = false;
+    bool enable_mic = false;
     const char* hmac_key = nullptr;
     size_t hmac_key_len = 0;
 };
@@ -39,12 +40,16 @@ static std::atomic<bool> g_running{true};
 static int g_serial_fd = -1;
 static int g_epoll_fd = -1;
 static int g_timer_fd = -1;
+static int g_mic_fd = -1;          /* arecord pipe fd */
 static uint32_t g_last_valid_seq = 0;
 static uint8_t g_hmac_key[32];
 static bool g_hmac_key_set = false;
 
+/* ─── Audio Streaming Constants ─── */
+#define AUDIO_FRAME_BYTES 320      /* 160 samples * 2 bytes = 320 bytes (10ms @ 16kHz 16-bit mono) */
+
 /* ─── Signal Handler ─── */
-static void signal_handler(int sig) {
+static void signal_handler(int /*sig*/) {
     g_running = false;
 }
 
@@ -172,6 +177,25 @@ static bool verify_probe_intent(const ExmProbeIntent* intent) {
     return true;
 }
 
+/* ─── Audio Frame Send (non-blocking) ─── */
+static bool send_audio_frame(int serial_fd, uint32_t seq, const int16_t* pcm, size_t n) {
+    if (n != 160) return false;
+    
+    ExmAudioFrame frame;
+    frame.seq = seq;
+    std::memcpy(frame.pcm, pcm, 160 * sizeof(int16_t));
+    
+    // Non-blocking send - if it would block, drop frame
+    int flags = fcntl(serial_fd, F_GETFL, 0);
+    if (flags < 0) return false;
+    fcntl(serial_fd, F_SETFL, flags | O_NONBLOCK);
+    
+    bool ok = send_packet(serial_fd, PKT_AUDIO_FRAME, 0, &frame, sizeof(frame));
+    
+    fcntl(serial_fd, F_SETFL, flags);  // restore
+    return ok;
+}
+
 /* ─── Mock Serial for Testing ─── */
 static bool run_mock_tests() {
     printf("Running mock serial tests...\n");
@@ -296,7 +320,7 @@ static bool send_to_llm(const char* prompt, std::string& response) {
     }
     
     // JSON request
-    std::string json = "{\"prompt\":\"" + std::string(prompt) + "\",\"n_predict\":512,\"temperature\":0.1,\"grammar\":\"unified_diff\"}";
+    std::string json = "{\"prompt\":\"" + std::string(prompt) + "\",\"n_predict\":512,\"temperature\":0.1,\"_grammar\":\"unified_diff\"}";
     char request[4096];
     snprintf(request, sizeof(request),
         "POST %s HTTP/1.1\r\n"
@@ -332,6 +356,9 @@ static void run_daemon() {
     printf("ExMachina Host Daemon (exmd) starting...\n");
     printf("  Serial: %s @ %d baud\n", g_config.serial_port, g_config.baud_rate);
     printf("  LLM: %s\n", g_config.llm_url);
+    if (g_config.enable_mic) {
+        printf("  Mic: enabled (arecord 16kHz 16-bit mono)\n");
+    }
     
     // Open serial
     if (g_config.mock_serial) {
@@ -386,10 +413,59 @@ static void run_daemon() {
         exit(1);
     }
     
+    // Start arecord if mic enabled
+    if (g_config.enable_mic) {
+        // Create pipe for arecord stdout
+        int pipefd[2];
+        if (pipe(pipefd) < 0) {
+            perror("pipe");
+            exit(1);
+        }
+        
+        pid_t pid = fork();
+        if (pid < 0) {
+            perror("fork");
+            exit(1);
+        }
+        
+        if (pid == 0) {
+            // Child: run arecord
+            close(pipefd[0]);  // Close read end
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[1]);
+            
+            // arecord -q -f S16_LE -r 16000 -c 1 -t raw
+            execlp("arecord", "arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", nullptr);
+            perror("execlp arecord");
+            _exit(1);
+        }
+        
+        // Parent: close write end, keep read end non-blocking
+        close(pipefd[1]);
+        g_mic_fd = pipefd[0];
+        
+        int flags = fcntl(g_mic_fd, F_GETFL, 0);
+        fcntl(g_mic_fd, F_SETFL, flags | O_NONBLOCK);
+        
+        ev.events = EPOLLIN;
+        ev.data.fd = g_mic_fd;
+        if (epoll_ctl(g_epoll_fd, EPOLL_CTL_ADD, g_mic_fd, &ev) < 0) {
+            perror("epoll_ctl mic");
+            exit(1);
+        }
+        
+        printf("  arecord started: pid=%d, mic_fd=%d\n", pid, g_mic_fd);
+    }
+    
     printf("Daemon running (Ctrl+C to stop)...\n");
     
     uint8_t rx_payload[512];
     struct epoll_event events[8];
+    
+    // Audio buffering for mic
+    static uint8_t mic_buffer[AUDIO_FRAME_BYTES];
+    static size_t mic_buf_pos = 0;
+    static uint32_t audio_seq = 0;
     
     while (g_running) {
         int n = epoll_wait(g_epoll_fd, events, 8, 100);
@@ -428,17 +504,22 @@ static void run_daemon() {
                             
                             // Build prompt for LLM with telemetry + RAG context
                             // For now, just echo back
-                            std::string prompt = "Probe intent received: seq=" + std::to_string(intent->seq_num) + 
-                                               ", intent=" + std::to_string(intent->intent_id) +
-                                               ", rail_mv=" + std::to_string(intent->rail_mv) +
-                                               ", ripple_mv=" + std::to_string(intent->ripple_mv);
+                            std::string prompt = "###system\\nYou are ExMachina, an embedded hardware fault-diagnosis instrument. Given rail voltage and ripple in mV, output 3 terse lines: FAULT, LIKELY CAUSE, NEXT STEP. ###\\n###user\\nintent=CHECK_RAIL rail_mv=" + std::to_string(intent->rail_mv) + " ripple_mv=" + std::to_string(intent->ripple_mv) + " /no_think ###\\n###assistant\\n";
                             
                             // TODO: Fuse with RAG context from M3+M4
                             
                             // Send to LLM
                             std::string response;
                             if (send_to_llm(prompt.c_str(), response)) {
-                                printf("  LLM response received\n");
+                                printf("  Telemetry: rail=%u mV, ripple=%u mV\n", intent->rail_mv, intent->ripple_mv);
+                                auto cp = response.find("\"content\":\"");
+                                auto ce = response.find("\",\"", cp + 11);
+                                std::string txt = (cp != std::string::npos && ce != std::string::npos ? 
+                                    response.substr(cp + 11, ce - cp - 11) : response);
+                                auto tk = txt.find("###");
+                                if (tk != std::string::npos) txt = txt.substr(tk + 3);
+                                for (size_t i = 0; (i = txt.find("\\n", i)) != std::string::npos; i += 1) txt.replace(i, 2, "\n");
+                                printf("  [DIAGNOSIS]\n%s\n", txt.c_str());
                                 // TODO: Parse response, apply via sandbox if unified diff
                             }
                         } else {
@@ -449,11 +530,42 @@ static void run_daemon() {
                         // Probe heartbeat
                     }
                     else if (hdr.type == PKT_AUDIO_FRAME) {
-                        // Audio frame from probe (KWS)
+                        // Audio frame from probe (KWS) - could log or process
                     }
                 }
             }
+            else if (fd == g_mic_fd) {
+                // Read audio data from arecord
+                ssize_t bytes_read = read(g_mic_fd, mic_buffer + mic_buf_pos, AUDIO_FRAME_BYTES - mic_buf_pos);
+                if (bytes_read > 0) {
+                    mic_buf_pos += bytes_read;
+                    
+                    // Send complete frames
+                    while (mic_buf_pos >= AUDIO_FRAME_BYTES) {
+                        send_audio_frame(g_serial_fd, audio_seq++, (int16_t*)mic_buffer, 160);
+                        // Shift remaining data
+                        size_t remaining = mic_buf_pos - AUDIO_FRAME_BYTES;
+                        if (remaining > 0) {
+                            std::memmove(mic_buffer, mic_buffer + AUDIO_FRAME_BYTES, remaining);
+                        }
+                        mic_buf_pos = remaining;
+                    }
+                } else if (bytes_read == 0) {
+                    // EOF - arecord died
+                    printf("arecord pipe closed (EOF)\n");
+                    g_running = false;
+                } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    perror("read mic_fd");
+                    g_running = false;
+                }
+            }
         }
+    }
+    
+    // Cleanup
+    if (g_mic_fd >= 0) {
+        close(g_mic_fd);
+        g_mic_fd = -1;
     }
     
     printf("Shutting down...\n");
@@ -471,6 +583,9 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--mock-serial") == 0) {
             g_config.mock_serial = true;
         }
+        else if (strcmp(argv[i], "--mic") == 0) {
+            g_config.enable_mic = true;
+        }
         else if (strcmp(argv[i], "--hmac-key") == 0 && i + 1 < argc) {
             const char* key = argv[++i];
             size_t len = strlen(key);
@@ -478,6 +593,17 @@ int main(int argc, char** argv) {
             std::memcpy(g_hmac_key, key, len);
             std::memset(g_hmac_key + len, 0, 32 - len);
             g_hmac_key_set = true;
+        }
+        else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf("Usage: exmd [options]\n");
+            printf("Options:\n");
+            printf("  --port <path>       Serial port (default: /dev/ttyACM0)\n");
+            printf("  --llm-url <url>     LLM endpoint (default: http://127.0.0.1:8080/completion)\n");
+            printf("  --mock-serial       Run mock tests instead of connecting to hardware\n");
+            printf("  --mic               Enable virtual mic streaming (spawns arecord)\n");
+            printf("  --hmac-key <key>    HMAC key (32 bytes hex or raw)\n");
+            printf("  --help, -h          Show this help\n");
+            return 0;
         }
     }
     

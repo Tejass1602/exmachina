@@ -11,6 +11,7 @@ target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
 # Source files
 target_sources(app PRIVATE
     src/main.c
+    src/kws.c
 )
 
 # Link with shared protocol header

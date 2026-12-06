@@ -1,6 +1,6 @@
 /* ─── ExMachina Smart Bench Probe Firmware ─── */
 /* Target: Raspberry Pi Pico 2 W (RP2350A, Cortex-M33) */
-/* Implements: I2C scan, Rail probe, USB CDC + HMAC intent signing */
+/* Implements: I2C scan, Rail probe, USB CDC + HMAC intent signing, KWS */
 
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
@@ -11,26 +11,33 @@
 #include <zephyr/usb/usb_device.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/crc.h>
+#include <zephyr/sys/ring_buffer.h>
 #include <string.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <errno.h>
 
 #include "../../shared/exm_packet.h"
+#include "kws.h"
 
 /* ─── Logging ─── */
 LOG_MODULE_REGISTER(exm_probe, LOG_LEVEL_INF);
 
 /* ─── Pin Definitions ─── */
-#define I2C0_NODE		DT_NODELABEL(i2c0)
-#define ADC_NODE		DT_NODELABEL(adc)
-#define STATUS_LED_PIN		23  /* WL_GPIO0 */
-#define ADC0_CHANNEL		0   /* GP26 */
-#define ADC1_CHANNEL		1   /* GP27 */
+#define I2C0_NODE           DT_NODELABEL(i2c0)
+#define ADC_NODE            DT_NODELABEL(adc)
+#define STATUS_LED_PIN      23  /* WL_GPIO0 */
+#define ADC0_CHANNEL        0   /* GP26 */
+#define ADC1_CHANNEL        1   /* GP27 */
 
 /* ─── USB CDC ─── */
-#define CDC_ACM_CLASS		0x02
-#define USB_BUF_SIZE		512
+#define CDC_ACM_CLASS       0x02
+#define USB_BUF_SIZE        512
+
+/* ─── Audio Ring Buffer (>= 100ms = 1600 samples = 3200 bytes) ─── */
+#define AUDIO_RING_SIZE     3200   /* 100ms @ 16kHz 16-bit mono = 1600 samples = 3200 bytes */
+static uint8_t audio_ring_buf[AUDIO_RING_SIZE];
+static struct ring_buf audio_rb;
 
 /* ─── Global State ─── */
 static const struct device *i2c0_dev;
@@ -41,12 +48,6 @@ static struct k_work_q probe_work_q;
 static uint32_t seq_num = 0;
 static uint32_t last_heartbeat = 0;
 static uint8_t hmac_key[32];  /* EXM_DEV_HMAC_KEY - OTP in production */
-
-/* ─── Ring Buffers ─── */
-static uint8_t audio_ring[2][320];  /* 2 x 10ms frames @ 16kHz 16-bit mono */
-static volatile int audio_write_idx = 0;
-static volatile int audio_read_idx = 0;
-static volatile bool audio_ring_full = false;
 
 /* ─── HMAC-SHA256 (simplified for firmware - use mbedTLS in production) ─── */
 static inline uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
@@ -271,6 +272,54 @@ static void probe_pulse_stim(uint8_t param0, uint16_t param1) {
     /* TODO: Implement GPIO pulse on GP22 or similar */
 }
 
+/* ─── KWS Thread ─── */
+#define KWS_THREAD_STACK_SIZE  4096
+#define KWS_THREAD_PRIORITY    K_PRIO_COOP(6)
+
+static void kws_thread_fn(void *arg1, void *arg2, void *arg3) {
+    ARG_UNUSED(arg1);
+    ARG_UNUSED(arg2);
+    ARG_UNUSED(arg3);
+
+    LOG_INF("KWS thread started");
+
+    int16_t frame[160];
+    uint8_t byte_buf[320];
+
+    while (1) {
+        /* Wait for a full frame (320 bytes = 160 int16 samples) */
+        unsigned int key = irq_lock();
+        size_t avail = ring_buf_size_get(&audio_rb);
+        irq_unlock(key);
+
+        if (avail >= 320) {
+            key = irq_lock();
+            size_t got = ring_buf_get(&audio_rb, byte_buf, 320);
+            irq_unlock(key);
+
+            if (got == 320) {
+                /* Convert bytes to int16_t array (little-endian) */
+                for (int i = 0; i < 160; i++) {
+                    frame[i] = (int16_t)(byte_buf[i*2] | (byte_buf[i*2+1] << 8));
+                }
+
+                /* Process frame through KWS */
+                if (kws_process_frame(frame, 160)) {
+                    /* Voice detected - trigger rail probe */
+                    LOG_INF("KWS trigger -> probe_read_rail()");
+                    probe_read_rail();
+                }
+            }
+        } else {
+            /* No full frame available, sleep a bit */
+            k_sleep(K_MSEC(5));
+        }
+    }
+}
+
+K_THREAD_DEFINE(kws_thread, KWS_THREAD_STACK_SIZE, kws_thread_fn, NULL, NULL, NULL,
+                KWS_THREAD_PRIORITY, 0, 0);
+
 /* ─── USB CDC RX Handler ─── */
 static void cdc_acm_rx_cb(const struct device *dev, void *user_data) {
     static uint8_t rx_buf[8 + 512];
@@ -318,23 +367,21 @@ static void cdc_acm_rx_cb(const struct device *dev, void *user_data) {
                                     break;
                             }
                         }
+                        else if (hdr.type == PKT_AUDIO_FRAME && payload_needed == sizeof(ExmAudioFrame)) {
+                            /* Push audio frame to ring buffer */
+                            ExmAudioFrame *af = (ExmAudioFrame *)rx_buf;
+                            unsigned int key = irq_lock();
+                            size_t written = ring_buf_put(&audio_rb, (uint8_t *)af->pcm, sizeof(af->pcm));
+                            irq_unlock(key);
+                            if (written != sizeof(af->pcm)) {
+                                LOG_WRN("Audio ring buffer overflow: wrote %zu/%zu", written, sizeof(af->pcm));
+                            }
+                        }
                     }
                     header_done = false;
                     rx_pos = 0;
                 }
             }
-        }
-    }
-}
-
-/* ─── Audio Ring Buffer (for KWS) ─── */
-static void audio_ring_push(const uint8_t *data, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        audio_ring[audio_write_idx][audio_read_idx] = data[i];
-        audio_read_idx = (audio_read_idx + 1) % 320;
-        if (audio_read_idx == 0) {
-            audio_write_idx = 1 - audio_write_idx;
-            audio_ring_full = true;
         }
     }
 }
@@ -363,6 +410,12 @@ int main(void) {
     LOG_INF("ExMachina Smart Bench Probe starting...");
 
     memset(hmac_key, 0x42, sizeof(hmac_key));
+
+    /* Initialize audio ring buffer */
+    ring_buf_init(&audio_rb, AUDIO_RING_SIZE, audio_ring_buf);
+
+    /* Initialize KWS */
+    kws_init();
 
     /* Initialize timer */
     k_timer_init(&hb_timer, heartbeat_timer, NULL);
@@ -400,7 +453,7 @@ int main(void) {
     /* Start heartbeat timer (500ms) */
     k_timer_start(&hb_timer, K_MSEC(500), K_MSEC(500));
 
-    LOG_INF("Probe ready on USB CDC");
+    LOG_INF("Probe ready on USB CDC (KWS active)");
 
     /* Demo NPN driver (GP14) & Hardware Trigger Button (GP15) */
     const struct device *gpio0 = DEVICE_DT_GET(DT_NODELABEL(gpio0));
