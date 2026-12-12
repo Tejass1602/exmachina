@@ -307,6 +307,9 @@ static void kws_thread_fn(void *arg1, void *arg2, void *arg3) {
                     LOG_INF("KWS trigger -> probe_read_rail()");
                     probe_read_rail();
                 }
+                
+                /* Yield to prevent starving USB CDC-ACM RX */
+                k_yield();
             }
         } else {
             /* No full frame available, sleep a bit */
@@ -356,6 +359,11 @@ extern "C" bool kws_process_frame(const int16_t *pcm, size_t n) {
 
     /* Process when we have a full 30ms window */
     if (!kws_state.audio_window_filled) {
+        return false;
+    }
+
+    /* Stride: only run Mel-spectrogram + inference every 10th frame (10 Hz) */
+    if (kws_state.frames_processed % 10 != 0) {
         return false;
     }
 

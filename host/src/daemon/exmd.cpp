@@ -8,6 +8,7 @@
 #include <sys/epoll.h>
 #include <sys/timerfd.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <poll.h>
@@ -52,6 +53,7 @@ static int g_serial_fd = -1;
 static int g_epoll_fd = -1;
 static int g_timer_fd = -1;
 static int g_mic_fd = -1;          /* arecord pipe fd */
+static pid_t g_arecord_pid = -1;   /* arecord child PID for clean shutdown */
 static uint32_t g_last_valid_seq = 0;
 static uint8_t g_hmac_key[32];
 static bool g_hmac_key_set = false;
@@ -352,6 +354,13 @@ static bool verify_probe_intent(const ExmProbeIntent* intent) {
 /* ─── Audio Frame Send (non-blocking) ─── */
 static bool send_audio_frame(int serial_fd, uint32_t seq, const int16_t* pcm, size_t n) {
     if (n != 160) return false;
+    
+    // Check if serial TX buffer has space (POLLOUT) with 0 timeout
+    // If not writable, drop frame cleanly before writing anything
+    struct pollfd pfd = {serial_fd, POLLOUT, 0};
+    if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLOUT)) {
+        return false;  // TX buffer full, drop frame
+    }
     
     ExmAudioFrame frame;
     frame.seq = seq;
@@ -722,8 +731,10 @@ static void run_daemon() {
             dup2(pipefd[1], STDOUT_FILENO);
             close(pipefd[1]);
             
-            // arecord -q -f S16_LE -r 16000 -c 1 -t raw
-            execlp("arecord", "arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", nullptr);
+            // arecord -q -f S16_LE -r 16000 -c 1 -t raw -F 10000 -B 40000
+            // -F 10000: 10ms period size (low latency)
+            // -B 40000: 40ms buffer size
+            execlp("arecord", "arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-F", "10000", "-B", "40000", nullptr);
             perror("execlp arecord");
             _exit(1);
         }
@@ -731,6 +742,7 @@ static void run_daemon() {
         // Parent: close write end, keep read end non-blocking
         close(pipefd[1]);
         g_mic_fd = pipefd[0];
+        g_arecord_pid = pid;
         
         int flags = fcntl(g_mic_fd, F_GETFL, 0);
         fcntl(g_mic_fd, F_SETFL, flags | O_NONBLOCK);
@@ -859,6 +871,13 @@ static void run_daemon() {
     if (g_mic_fd >= 0) {
         close(g_mic_fd);
         g_mic_fd = -1;
+    }
+    
+    // Clean shutdown of arecord child
+    if (g_arecord_pid > 0) {
+        kill(g_arecord_pid, SIGTERM);
+        waitpid(g_arecord_pid, nullptr, 0);
+        g_arecord_pid = -1;
     }
     
     // Stop and join worker thread
