@@ -19,6 +19,10 @@
 #include <csignal>
 #include <cstdarg>
 #include <sys/ioctl.h>
+#include <mutex>
+#include <condition_variable>
+#include <optional>
+#include <curl/curl.h>
 
 #include "../shared/exm_packet.h"
 #include "daemon/hmac_sha256.h"
@@ -29,6 +33,7 @@ struct ExmdConfig {
     const char* serial_port = "/dev/ttyACM0";
     int baud_rate = 921600;
     const char* llm_url = "http://127.0.0.1:8080/completion";
+    const char* llm_model = "unsloth/Qwen3-4B-GGUF:Q4_K_M";
     bool mock_serial = false;
     bool enable_mic = false;
     const char* hmac_key = nullptr;
@@ -37,9 +42,8 @@ struct ExmdConfig {
 
 /* ─── Configuration Constants ─── */
 static constexpr int EPLL_WAIT_TIMEOUT_MS = 100;    // epoll timeout (ms)
-static constexpr int HTTP_CONNECT_TIMEOUT_MS = 5000; // connect timeout
-static constexpr int HTTP_SEND_TIMEOUT_MS = 10000;  // send timeout
-static constexpr int HTTP_RECV_TIMEOUT_MS = 30000;  // recv timeout (LLM can be slow)
+static constexpr long HTTP_CONNECT_TIMEOUT_MS = 1000;  // connect timeout (1s)
+static constexpr long HTTP_TOTAL_TIMEOUT_MS = 5000;    // total timeout (5s)
 
 /* ─── Global State ─── */
 static ExmdConfig g_config;
@@ -59,9 +63,42 @@ static const uint16_t EXM_MAGIC = 0x4558; // "XE" magic bytes
 /* ─── Audio Streaming Constants ─── */
 #define AUDIO_FRAME_BYTES 320      /* 160 samples * 2 bytes = 320 bytes (10ms @ 16kHz 16-bit mono) */
 
+/* ─── LLM Worker Thread (Latest-Wins Queue) ─── */
+struct LlmJob {
+    uint32_t seq;
+    uint8_t intent_id;
+    uint16_t rail_mv;
+    uint16_t ripple_mv;
+    std::chrono::steady_clock::time_point t_rx_steady;
+};
+
+static std::mutex g_job_mutex;
+static std::condition_variable g_job_cv;
+static std::optional<LlmJob> g_pending_job;
+static std::thread g_llm_worker;
+static std::atomic<bool> g_worker_running{true};
+
+/* ─── Static System Prompt (identical every request for KV-cache) ─── */
+static const char* const SYSTEM_PROMPT =
+    "###system\n"
+    "You are ExMachina, an embedded hardware fault-diagnosis instrument. "
+    "Given rail voltage and ripple in mV, output 3 terse lines: FAULT, LIKELY CAUSE, NEXT STEP. "
+    "###\n";
+
+/* ─── libcurl SSE Write Callback State ─── */
+struct SseParser {
+    std::string buffer;
+    bool first_token = true;
+    std::chrono::steady_clock::time_point t_start;
+    bool stop_seen = false;
+    std::string full_response;  // for debugging
+};
+
 /* ─── Signal Handler ─── */
 static void signal_handler(int /*sig*/) {
     g_running = false;
+    g_worker_running = false;
+    g_job_cv.notify_all();
 }
 
 /* ─── Serial Port ─── */
@@ -432,90 +469,164 @@ static bool run_mock_tests() {
     return true;
 }
 
-/* ─── HTTP Client with Timeouts ─── */
-static bool send_to_llm(const char* prompt, std::string& response) {
-    // Parse URL
-    std::string url = g_config.llm_url;
-    std::string host = "127.0.0.1";
-    int port = 8080;
-    std::string path = "/completion";
+/* ─── SSE Parser (libcurl write callback) ─── */
+static size_t sse_write_callback(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    SseParser* parser = static_cast<SseParser*>(userdata);
+    size_t total = size * nmemb;
+    parser->buffer.append(ptr, total);
+    parser->full_response.append(ptr, total);
     
-    // Simple HTTP POST with timeouts
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) return false;
-    
-    // Set non-blocking for connect timeout
-    int flags = fcntl(sock, F_GETFL, 0);
-    fcntl(sock, F_SETFL, flags | O_NONBLOCK);
-    
-    struct sockaddr_in addr = {};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
-    
-    // Connect with timeout
-    if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        if (errno != EINPROGRESS) {
-            close(sock);
-            return false;
+    // Process complete SSE events (data: {...}\n\n)
+    size_t pos = 0;
+    while (true) {
+        size_t data_pos = parser->buffer.find("data: ", pos);
+        if (data_pos == std::string::npos) break;
+        
+        size_t event_end = parser->buffer.find("\n\n", data_pos);
+        if (event_end == std::string::npos) break; // Incomplete event
+        
+        std::string event = parser->buffer.substr(data_pos + 6, event_end - data_pos - 6);
+        pos = event_end + 2;
+        
+        // Skip [DONE] marker
+        if (event == "[DONE]") {
+            parser->stop_seen = true;
+            continue;
         }
         
-        // Wait for connect to complete
-        struct pollfd pfd = {sock, POLLOUT, 0};
-        if (poll(&pfd, 1, HTTP_CONNECT_TIMEOUT_MS) <= 0) {
-            close(sock);
-            return false;
+        // Parse JSON for "content" and "stop"
+        size_t content_pos = event.find("\"content\":\"");
+        if (content_pos != std::string::npos) {
+            content_pos += 11; // length of "\"content\":\""
+            size_t content_end = event.find("\"", content_pos);
+            if (content_end != std::string::npos) {
+                std::string token = event.substr(content_pos, content_end - content_pos);
+                
+                // Unescape common JSON escapes
+                size_t esc_pos;
+                while ((esc_pos = token.find("\\n")) != std::string::npos) {
+                    token.replace(esc_pos, 2, "\n");
+                }
+                while ((esc_pos = token.find("\\\"")) != std::string::npos) {
+                    token.replace(esc_pos, 2, "\"");
+                }
+                while ((esc_pos = token.find("\\\\")) != std::string::npos) {
+                    token.replace(esc_pos, 2, "\\");
+                }
+                
+                if (!token.empty()) {
+                    if (parser->first_token) {
+                        parser->first_token = false;
+                        auto t_now = std::chrono::steady_clock::now();
+                        auto ttft_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_now - parser->t_start).count();
+                        printf("[+%ldms] TTFT\n", static_cast<long>(ttft_ms));
+                        fflush(stdout);
+                    }
+                    
+                    // Print token immediately with fflush
+                    printf("%s", token.c_str());
+                    fflush(stdout);
+                }
+            }
         }
         
-        // Check connect result
-        int error = 0;
-        socklen_t len = sizeof(error);
-        getsockopt(sock, SOL_SOCKET, SO_ERROR, &error, &len);
-        if (error != 0) {
-            close(sock);
-            return false;
+        // Check for stop: true
+        if (event.find("\"stop\":true") != std::string::npos) {
+            parser->stop_seen = true;
         }
     }
     
-    // Restore blocking mode for send/recv
-    fcntl(sock, F_SETFL, flags);
+    // Keep unprocessed tail
+    if (pos > 0) {
+        parser->buffer.erase(0, pos);
+    }
     
-    // Set send/recv timeouts
-    struct timeval send_timeout = {HTTP_SEND_TIMEOUT_MS / 1000, (HTTP_SEND_TIMEOUT_MS % 1000) * 1000};
-    struct timeval recv_timeout = {HTTP_RECV_TIMEOUT_MS / 1000, (HTTP_RECV_TIMEOUT_MS % 1000) * 1000};
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &recv_timeout, sizeof(recv_timeout));
+    return total;
+}
+
+/* ─── LLM Worker Thread Function ─── */
+static void llm_worker_thread() {
+    // Persistent CURL handle for keep-alive
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        fprintf(stderr, "[LLM] Failed to initialize curl\n");
+        return;
+    }
     
-    // JSON request with strict stop sequences and low token limit
-    std::string json = "{\"prompt\":\"" + std::string(prompt) + "\",\"n_predict\":64,\"temperature\":0.1,\"stop\":[\"###\",\"\\n\\n\",\"###system\",\"###user\",\"###assistant\"],\"_grammar\":\"unified_diff\"}";
-    char request[4096];
-    snprintf(request, sizeof(request),
-        "POST %s HTTP/1.1\r\n"
-        "Host: %s:%d\r\n"
-        "Content-Type: application/json\r\n"
-        "Content-Length: %zu\r\n"
-        "Connection: close\r\n"
-        "\r\n"
-        "%s",
-        path.c_str(), host.c_str(), port, json.size(), json.c_str());
+    // Keep-alive settings
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, 30L);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, 10L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, HTTP_CONNECT_TIMEOUT_MS);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, HTTP_TOTAL_TIMEOUT_MS);
+    curl_easy_setopt(curl, CURLOPT_URL, g_config.llm_url);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, sse_write_callback);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, nullptr); // Will set per-request
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
     
-    send(sock, request, strlen(request), 0);
+    struct curl_slist* headers = nullptr;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, "Accept: text/event-stream");
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     
-    // Read response (with timeout)
-    char buffer[8192];
-    ssize_t n = recv(sock, buffer, sizeof(buffer) - 1, 0);
-    close(sock);
+    while (g_worker_running) {
+        LlmJob job;
+        {
+            std::unique_lock<std::mutex> lock(g_job_mutex);
+            g_job_cv.wait(lock, [] { return !g_worker_running || g_pending_job.has_value(); });
+            
+            if (!g_worker_running) break;
+            if (!g_pending_job.has_value()) continue;
+            
+            job = g_pending_job.value();
+            g_pending_job.reset(); // Clear after taking
+        }
+        
+        // Build prompt: static system prompt + dynamic user part (identical prefix for KV cache)
+        // End with FAULT: so model completes the diagnosis directly
+        char user_prompt[256];
+        snprintf(user_prompt, sizeof(user_prompt),
+                 "###user\nintent=CHECK_RAIL rail_mv=%u ripple_mv=%u /no_think ###\n###assistant\nFAULT:",
+                 job.rail_mv, job.ripple_mv);
+        
+        std::string full_prompt = SYSTEM_PROMPT;
+        full_prompt += user_prompt;
+        
+        // JSON request with KV-cache, streaming, and strict stop sequences
+        std::string json = "{\"prompt\":\"" + full_prompt + 
+            "\",\"cache_prompt\":true,\"stream\":true,\"n_predict\":64,\"temperature\":0.1,"
+            "\"stop\":[\"###\",\"\\n\\n\",\"###system\",\"###user\",\"###assistant\",\"<|eot_id|>\"]";
+        if (g_config.llm_model && strlen(g_config.llm_model) > 0) {
+            json += ",\"model\":\"" + std::string(g_config.llm_model) + "\"";
+        }
+        json += "}";
+        
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json.c_str());
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, json.size());
+        
+        // Initialize SSE parser
+        SseParser parser;
+        parser.t_start = job.t_rx_steady;
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &parser);
+        
+        // Perform request
+        CURLcode res = curl_easy_perform(curl);
+        
+        if (res != CURLE_OK) {
+            fprintf(stderr, "[LLM] curl_easy_perform() failed: %s\n", curl_easy_strerror(res));
+        }
+        
+        // Print total time
+        auto t_end = std::chrono::steady_clock::now();
+        auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_end - job.t_rx_steady).count();
+        printf("\n[+%ldms] Total\n", static_cast<long>(total_ms));
+        fflush(stdout);
+    }
     
-    if (n <= 0) return false;
-    buffer[n] = '\0';
-    
-    // Extract JSON body (skip headers)
-    char* body = strstr(buffer, "\r\n\r\n");
-    if (body) body += 4;
-    else body = buffer;
-    
-    response = body;
-    return true;
+    // Cleanup
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
 }
 
 /* ─── Main Loop ─── */
@@ -523,6 +634,9 @@ static void run_daemon() {
     printf("ExMachina Host Daemon (exmd) starting...\n");
     printf("  Serial: %s @ %d baud\n", g_config.serial_port, g_config.baud_rate);
     printf("  LLM: %s\n", g_config.llm_url);
+    if (g_config.llm_model && strlen(g_config.llm_model) > 0) {
+        printf("  Model: %s\n", g_config.llm_model);
+    }
     if (g_config.enable_mic) {
         printf("  Mic: enabled (arecord 16kHz 16-bit mono)\n");
     }
@@ -545,6 +659,11 @@ static void run_daemon() {
     }
     printf("  Serial opened: fd=%d\n", g_serial_fd);
     printf("  Serial ready, entering epoll loop...\n");
+    fflush(stdout);
+    
+    // Start LLM worker thread
+    g_llm_worker = std::thread(llm_worker_thread);
+    printf("  LLM worker thread started\n");
     fflush(stdout);
     
     // Epoll setup
@@ -633,8 +752,8 @@ static void run_daemon() {
     uint8_t rx_payload[512];
     struct epoll_event events[8];
     
-    // Audio buffering for mic
-    static uint8_t mic_buffer[AUDIO_FRAME_BYTES];
+    // Audio buffering for mic (2x size to allow safe shifting)
+    static uint8_t mic_buffer[2 * AUDIO_FRAME_BYTES];
     static size_t mic_buf_pos = 0;
     static uint32_t audio_seq = 0;
     
@@ -667,58 +786,31 @@ static void run_daemon() {
                     if (hdr.type == PKT_PROBE_INTENT && hdr.payload_len == sizeof(ExmProbeIntent)) {
                         ExmProbeIntent* intent = (ExmProbeIntent*)rx_payload;
                         
-                        printf("Received PROBE_INTENT: seq=%u, intent=%u, conf=%u\n",
-                               intent->seq_num, intent->intent_id, intent->confidence);
+                        printf("Received PROBE_INTENT: seq=%u, rail=%u mV, ripple=%u mV\n",
+                               intent->seq_num, intent->rail_mv, intent->ripple_mv);
                         fflush(stdout);
                         
                         if (verify_probe_intent(intent)) {
                             printf("  HMAC verified, seq=%u\n", intent->seq_num);
                             fflush(stdout);
                             
-                            // Build prompt for LLM with telemetry + RAG context
-                            // End with FAULT: so model completes the diagnosis directly
-                            std::string prompt = "###system\\nYou are ExMachina, an embedded hardware fault-diagnosis instrument. Given rail voltage and ripple in mV, output 3 terse lines: FAULT, LIKELY CAUSE, NEXT STEP. ###\\n###user\\nintent=CHECK_RAIL rail_mv=" + std::to_string(intent->rail_mv) + " ripple_mv=" + std::to_string(intent->ripple_mv) + " /no_think ###\\n###assistant\\nFAULT:";
+                            // Capture receive timestamp for TTFT measurement
+                            auto t_rx = std::chrono::steady_clock::now();
                             
-                            // TODO: Fuse with RAG context from M3+M4
-                            
-                            // Timestamp before LLM call
-                            auto t_llm_start = std::chrono::steady_clock::now();
-                            auto t0 = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                t_llm_start.time_since_epoch()).count();
-                            printf("  [+0ms] Calling LLM...\n");
-                            fflush(stdout);
-                            
-                            // Send to LLM
-                            std::string response;
-                            if (send_to_llm(prompt.c_str(), response)) {
-                                auto t_llm_end = std::chrono::steady_clock::now();
-                                auto t1 = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    t_llm_end.time_since_epoch()).count();
-                                printf("  [+%lldms] LLM returned\n", t1 - t0);
-                                fflush(stdout);
-                                
-                                printf("  Telemetry: rail=%u mV, ripple=%u mV\n", intent->rail_mv, intent->ripple_mv);
-                                fflush(stdout);
-                                auto cp = response.find("\"content\":\"");
-                                auto ce = response.find("\",\"", cp + 11);
-                                std::string txt = (cp != std::string::npos && ce != std::string::npos ? 
-                                    response.substr(cp + 11, ce - cp - 11) : response);
-                                // Clean up: remove stop sequence artifacts
-                                auto tk = txt.find("###");
-                                if (tk != std::string::npos) txt = txt.substr(0, tk);
-                                // Remove any stray "###" or "assistant" artifacts
-                                while ((tk = txt.find("###")) != std::string::npos) txt.erase(tk, 3);
-                                while ((tk = txt.find("assistant")) != std::string::npos) txt.erase(tk, 9);
-                                // Ensure it starts with FAULT:
-                                if (txt.find("FAULT:") != 0) {
-                                    txt = "FAULT: " + txt;
-                                }
-                                // Replace \n with actual newlines
-                                for (size_t i = 0; (i = txt.find("\\n", i)) != std::string::npos; i += 1) txt.replace(i, 2, "\n");
-                                printf("  [DIAGNOSIS]\n%s\n", txt.c_str());
-                                fflush(stdout);
-                                // TODO: Parse response, apply via sandbox if unified diff
+                            // Enqueue job (latest-wins: overwrite any pending unstarted job)
+                            {
+                                std::lock_guard<std::mutex> lock(g_job_mutex);
+                                g_pending_job = LlmJob{
+                                    .seq = intent->seq_num,
+                                    .intent_id = intent->intent_id,
+                                    .rail_mv = intent->rail_mv,
+                                    .ripple_mv = intent->ripple_mv,
+                                    .t_rx_steady = t_rx
+                                };
                             }
+                            g_job_cv.notify_one();
+                            
+                            // Return immediately to epoll - worker handles LLM async
                         } else {
                             printf("  HMAC verification FAILED\n");
                             fflush(stdout);
@@ -734,7 +826,7 @@ static void run_daemon() {
             }
             else if (fd == g_mic_fd) {
                 // Read audio data from arecord
-                ssize_t bytes_read = read(g_mic_fd, mic_buffer + mic_buf_pos, AUDIO_FRAME_BYTES - mic_buf_pos);
+                ssize_t bytes_read = read(g_mic_fd, mic_buffer + mic_buf_pos, 2 * AUDIO_FRAME_BYTES - mic_buf_pos);
                 if (bytes_read > 0) {
                     mic_buf_pos += bytes_read;
                     
@@ -744,7 +836,10 @@ static void run_daemon() {
                         // Shift remaining data
                         size_t remaining = mic_buf_pos - AUDIO_FRAME_BYTES;
                         if (remaining > 0) {
-                            std::memmove(mic_buffer, mic_buffer + AUDIO_FRAME_BYTES, remaining);
+                            // Use byte-by-byte copy to avoid compiler warning about pointer arithmetic
+                            for (size_t i = 0; i < remaining; ++i) {
+                                mic_buffer[i] = mic_buffer[AUDIO_FRAME_BYTES + i];
+                            }
                         }
                         mic_buf_pos = remaining;
                     }
@@ -766,6 +861,13 @@ static void run_daemon() {
         g_mic_fd = -1;
     }
     
+    // Stop and join worker thread
+    g_worker_running = false;
+    g_job_cv.notify_all();
+    if (g_llm_worker.joinable()) {
+        g_llm_worker.join();
+    }
+    
     printf("Shutting down...\n");
 }
 
@@ -784,6 +886,9 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--mic") == 0) {
             g_config.enable_mic = true;
         }
+        else if (strcmp(argv[i], "--llm-model") == 0 && i + 1 < argc) {
+            g_config.llm_model = argv[++i];
+        }
         else if (strcmp(argv[i], "--hmac-key") == 0 && i + 1 < argc) {
             const char* key = argv[++i];
             size_t len = strlen(key);
@@ -797,6 +902,7 @@ int main(int argc, char** argv) {
             printf("Options:\n");
             printf("  --port <path>       Serial port (default: /dev/ttyACM0)\n");
             printf("  --llm-url <url>     LLM endpoint (default: http://127.0.0.1:8080/completion)\n");
+            printf("  --llm-model <name>  LLM model name (default: unsloth/Qwen3-4B-GGUF:Q4_K_M)\n");
             printf("  --mock-serial       Run mock tests instead of connecting to hardware\n");
             printf("  --mic               Enable virtual mic streaming (spawns arecord)\n");
             printf("  --hmac-key <key>    HMAC key (32 bytes hex or raw)\n");
@@ -821,6 +927,9 @@ int main(int argc, char** argv) {
         }
     }
     
+    // Initialize libcurl
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    
     // Use sigaction instead of signal() - SA_RESTART=0 so epoll_wait is interrupted
     struct sigaction sa = {};
     sa.sa_handler = signal_handler;
@@ -830,6 +939,9 @@ int main(int argc, char** argv) {
     sigaction(SIGTERM, &sa, nullptr);
     
     run_daemon();
+    
+    // Cleanup libcurl
+    curl_global_cleanup();
     
     if (g_serial_fd >= 0) close_serial(g_serial_fd);
     if (g_epoll_fd >= 0) close(g_epoll_fd);
